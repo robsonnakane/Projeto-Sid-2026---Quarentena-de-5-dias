@@ -51,6 +51,22 @@ echo ">>Lista dos pacotes atualizáveis<<"
 apt list --upgradable --no-pager 2>/dev/null || true
 echo "$?"
 echo "########################################################################################################"
+echo ">>Atualização do Flatpak<<"
+sudo flatpak update -y || true
+echo "$?"
+echo ">>Atualização dos pacotes instalados via distrobox<<"
+distrobox enter archlinux -- sudo pacman -Syyuu --noconfirm || true
+echo ">>Limpeza do cache archlinux<<"
+distrobox enter archlinux -- sudo pacman -Scc --noconfirm || true
+echo "$?"
+##Baixar um vídeo em melhor qualidade:##
+#distrobox enter archlinux -- yt-dlp URL
+    ##Baixar só áudio (MP3):
+#distrobox enter archlinux -- yt-dlp -x --audio-format mp3 URL
+
+##Importação dos arquivos transferidos via Tailscale (/var/lib/tailscale/files)
+#sudo tailscale file get ~/
+echo "########################################################################################################"
 sudo ./quarentena_debiansid.sh --executar || true
 echo "$?"
 echo ">>Lista dos pacotes com bugs<<"
@@ -69,27 +85,8 @@ echo ">>Limpeza de restos de pacotes<<"
 sudo apt-get purge $(dpkg -l | awk '/^rc/{print$2}') || true
 echo "$?"
 echo "########################################################################################################"
-echo ">>Atualização do Flatpak<<"
-sudo flatpak update -y || true
-echo "$?"
-echo ">>Atualização dos pacotes instalados via distrobox<<"
-distrobox enter archlinux -- sudo pacman -Syyuu --noconfirm || true
-echo ">>Limpeza do cache archlinux<<"
-distrobox enter archlinux -- sudo pacman -Scc --noconfirm || true
-echo "$?"
-##Baixar um vídeo em melhor qualidade:##
-#distrobox enter archlinux -- yt-dlp URL
-    ##Baixar só áudio (MP3):
-#distrobox enter archlinux -- yt-dlp -x --audio-format mp3 URL
-
-##Importação dos arquivos transferidos via Tailscale (/var/lib/tailscale/files)
-#sudo tailscale file get ~/
+echo "Ferramenta de detecção de dependencias"
 echo "########################################################################################################"
-echo ">>Upagrade System<<"
-echo apt upgrade || true
-echo "$?"
-sudo apt full-upgrade || true
-echo "$?"
 echo ">>Lista das dependencias dos pacotes a remover<<"
 apt -s full-upgrade | awk '/^Remv / {print $2}' | xargs -I {} sh -c '
   echo "----------------------------------------";
@@ -101,9 +98,16 @@ apt -s full-upgrade | awk '/^Remv / {print $2}' | xargs -I {} sh -c '
   echo "[⬆️] Quem DEPENDE DELE instalado no sistema (Dep. Reversas):";
   apt-cache rdepends --installed {} | grep -v -E "(Reverse Depends:|{})" | awk "{print \"  -> \" \$1}" || echo "  (Nenhum)";
   echo "";'
+echo "Independentemente se o pacote a remover tiver ou não dependencias, antes de quaisquer ação, pesquisar na internet se há algum problema na remoção deste pacote"
+echo "$?"
+echo "########################################################################################################"
+echo ">>Upagrade System<<"
+echo apt upgrade || true
+echo "$?"
+sudo apt full-upgrade || true
 echo "$?"
 echo ">>APT Autopurge<<"
-sudo apt autopurge || true
+sudo apt autoremove --purge || true
 echo "$?"
 echo "########################################################################################################"
 sudo ./"Validador de Inicialização Automática (Post-Upgrade Health Check).sh"
