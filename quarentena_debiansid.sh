@@ -1,8 +1,9 @@
 #!/bin/bash
+
 # Arquivo permanente para cache de datas (evita consultas repetidas à rede)
-ARQUIVO_CACHE=$HOME/.config/quarentena_changelog_cache.txt
-mkdir -p $(dirname $ARQUIVO_CACHE)
-touch $ARQUIVO_CACHE
+ARQUIVO_CACHE="$HOME/.config/quarentena_changelog_cache.txt"
+mkdir -p "$(dirname "$ARQUIVO_CACHE")"
+touch "$ARQUIVO_CACHE"
 
 # Cores para o terminal
 VERDE='\033[0;32m'
@@ -22,8 +23,21 @@ if ! command -v apt-listbugs &> /dev/null; then
     exit 1
 fi
 
-#echo -e "${AZUL}Sincronizando índices dos repositórios...${SEM_COR}"
-#sudo apt-get update -qq
+# Função para aplicar hold/unhold em bloco na família systemd
+aplicar_marca() {
+    local acao="$1"
+    local pkg="$2"
+
+    if [[ "$pkg" == *systemd* ]] || [[ "$pkg" == *udev* ]]; then
+        local familia_systemd
+        familia_systemd=$(dpkg-query -W -f='${Package} ${Source}\n' | awk '$2 ~ /^systemd/ {print $1}')
+        if [ -n "$familia_systemd" ]; then
+            sudo apt-mark "$acao" $familia_systemd
+            return
+        fi
+    fi
+    sudo apt-mark "$acao" "$pkg"
+}
 
 # 1. Captura pacotes da fila de upgrade e pacotes em hold
 fila_upgrade=$(sudo apt-get -s dist-upgrade | awk '/^Inst/ {print $2}')
@@ -47,13 +61,55 @@ else
 fi
 echo -e "======================================================================${SEM_COR}"
 
-# Captura o timestamp do momento atual para o cálculo
+# 2. Monta lista única de alvos e faz UMA ÚNICA consulta na rede à BTS do Debian
+lista_alvos_bts=()
+for pkg in $todos_pacotes; do
+    lista_alvos_bts+=("$pkg")
+    if [[ "$pkg" == linux-image-* ]] || [[ "$pkg" == linux-headers-* ]]; then
+        lista_alvos_bts+=("src:linux")
+    elif [[ "$pkg" == *systemd* ]] || [[ "$pkg" == *udev* ]]; then
+        lista_alvos_bts+=("src:systemd")
+    fi
+done
+
+# Remove duplicatas da lista de consulta
+mapfile -t alvos_unicos < <(printf "%s\n" "${lista_alvos_bts[@]}" | sort -u)
+
+echo -e "${AZUL}🔍 Consultando BTS do Debian em lote único (${#alvos_unicos[@]} alvos)...${SEM_COR}"
+
+tentativas=1
+max_tentativas=3
+saida_bugs_global=""
+falha_rede_bts=false
+
+while [ $tentativas -le $max_tentativas ]; do
+    tempo_limite=$(( 15 + (tentativas * 15) ))
+    saida_bugs_global=$(timeout "$tempo_limite" apt-listbugs list "${alvos_unicos[@]}" 2>/dev/null)
+    status_timeout=$?
+
+    if [ $status_timeout -eq 124 ]; then
+        echo -e "${AMARELO}⚠️ Consulta em lote demorou mais de ${tempo_limite}s (Tentativa $tentativas/$max_tentativas)...${SEM_COR}"
+        tentativas=$((tentativas + 1))
+        sleep 3
+    else
+        break
+    fi
+done
+
+if [ $status_timeout -eq 124 ]; then
+    falha_rede_bts=true
+    echo -e "${VERMELHO}❌ Falha de comunicação com a BTS do Debian após $max_tentativas tentativas. Modo preventivo ativado.${SEM_COR}"
+fi
+
+# Captura o timestamp atual
 data_atual_s=$(date +%s)
 
+# 3. Processa cada pacote localmente (instantâneo, sem novas chamadas à BTS)
 for pacote in $todos_pacotes; do
     echo "----------------------------------------------------------------------"
+    pacotes_em_hold_atual=$(apt-mark showhold)
     estado_hold="Não"
-    if echo "$pacotes_em_hold" | grep -q "^$pacote$" ; then
+    if echo "$pacotes_em_hold_atual" | grep -q "^$pacote$" ; then
         estado_hold="Sim"
     fi
 
@@ -66,7 +122,6 @@ for pacote in $todos_pacotes; do
         echo -e "${AZUL}📦 Pacote: $pacote (Status: Na fila de Upgrade)${SEM_COR}"
     fi
 
-    # Identifica se o pacote já alcançou a última versão disponível
     if [ "$versao_atual" == "$versao_nova" ] || [ -z "$versao_nova" ]; then
         echo "• Versão estável/instalada: $versao_atual (Última disponível)"
         versao_alvo=$versao_atual
@@ -75,24 +130,19 @@ for pacote in $todos_pacotes; do
         versao_alvo=$versao_nova
     fi
 
-    # --- Cálculo dinâmico via Changelog Oficial (com Fallback para Data Local e Cache) ---
+    # --- Cálculo dinâmico via Changelog Oficial (com Timeout, Fallback e Cache) ---
     diferenca_dias=0
     chave_cache="${pacote}_${versao_alvo}"
-
-    # 1. Procura a data primeiro no cache local
     data_pacote=$(grep "^${chave_cache} " "$ARQUIVO_CACHE" | cut -d ' ' -f2-)
 
     if [ -z "$data_pacote" ]; then
-        # 2. Busca a data completa na assinatura oficial do Debian Changelog
-        data_pacote=$(apt-get changelog "${pacote}=${versao_alvo}" 2>/dev/null | grep -E '^ --' | head -n 1 | sed 's/.*>  //')
+        data_pacote=$(timeout 10 apt-get changelog "${pacote}=${versao_alvo}" 2>/dev/null | grep -E '^ --' | head -n 1 | sed 's/.*>  //')
 
-        # 3. Fallback: Se o pacote não possuir changelog remoto (ex: repositório externo), usa data local
         if [ -z "$data_pacote" ]; then
             data_pacote=$(date -R)
-            echo -e "• ${AMARELO}ℹ️ Sem changelog remoto; iniciando quarentena pela data local.${SEM_COR}"
+            echo -e "• ${AMARELO}ℹ️ Sem changelog remoto (ou timeout); iniciando quarentena pela data local.${SEM_COR}"
         fi
 
-        # Salva a data validada no cache local
         echo "${chave_cache} ${data_pacote}" >> "$ARQUIVO_CACHE"
     fi
 
@@ -108,41 +158,26 @@ for pacote in $todos_pacotes; do
 
     echo -e "• Idade da versão instalada/candidata: ${AMARELO}$diferenca_dias dias${SEM_COR}"
 
-    # 2. Executa a listagem individual com proteção contra travamento (Looping de Timeout)
-    tentativas=1
-    max_tentativas=3
-    saida_bugs=""
-    status_timeout=0
-    alvos_bugs=("$pacote")
-    if [[ "$pacote" == linux-image-* ]] || [[ "$pacote" == linux-headers-* ]]; then
-        alvos_bugs+=("src:linux")
-    fi
-    # --------------------------------
-    while [ $tentativas -le $max_tentativas ]; do
-        # O comando timeout retorna 124 se estourar o tempo estipulado
-        saida_bugs=$(timeout 10 apt-listbugs list "${alvos_bugs[@]}" 2>/dev/null)
-        status_timeout=$?
-
-        if [ $status_timeout -eq 124 ]; then
-            echo -e "• ${AMARELO}⚠️ apt-listbugs demorou mais de 10s (Tentativa $tentativas/$max_tentativas). Reiniciando...${SEM_COR}"
-            tentativas=$((tentativas + 1))
-            sleep 1
-        else
-            break
-        fi
-    done
-
-    # Ação de segurança se o apt-listbugs falhar/travar de vez após as 3 tentativas
-    if [ $status_timeout -eq 124 ]; then
-        echo -e "• Status de Bugs: ${VERMELHO}❌ Erro de comunicação contínuo com a BTS do Debian.${SEM_COR}"
-        echo -e "• Ação: ${VERMELHO}Mantendo/Aplicando HOLD preventivo por falha na checagem.${SEM_COR}"
-        sudo apt-mark hold "$pacote" &>/dev/null
+    # Se a consulta global falhou por timeout, segura todos os pacotes por precaução
+    if [ "$falha_rede_bts" = true ]; then
+        echo -e "• Status de Bugs: ${VERMELHO}❌ Sem resposta da BTS do Debian.${SEM_COR}"
+        echo -e "• Ação: ${VERMELHO}Mantendo/Aplicando HOLD preventivo.${SEM_COR}"
+        aplicar_marca hold "$pacote" &>/dev/null
         continue
     fi
 
-    # Aplica os filtros baseados em strings
-    linhas_impeditivas=$(echo "$saida_bugs" | grep -E "Pendente|Encaminhado")
-    linhas_resolvidas=$(echo "$saida_bugs" | grep -E "Resolvido")
+    # Filtra localmente na saída global os bugs referentes ao pacote (ou ao seu pacote-fonte)
+    padrao_busca="^${pacote}[[:space:]]| - ${pacote}:"
+    if [[ "$pacote" == linux-image-* ]] || [[ "$pacote" == linux-headers-* ]]; then
+        padrao_busca+="|^src:linux[[:space:]]| - linux:"
+    elif [[ "$pacote" == *systemd* ]] || [[ "$pacote" == *udev* ]]; then
+        padrao_busca+="|^src:systemd[[:space:]]| - systemd:"
+    fi
+
+    # Extrai o bloco de bugs deste pacote da resposta global
+    bugs_pacote=$(echo "$saida_bugs_global" | grep -E "$padrao_busca")
+    linhas_impeditivas=$(echo "$bugs_pacote" | grep -E "Pendente|Encaminhado")
+    linhas_resolvidas=$(echo "$bugs_pacote" | grep -E "Resolvido")
 
     if [ -n "$linhas_impeditivas" ]; then
         echo -e "• Status de Bugs: ${VERMELHO}⚠️ BLOQUEADO! Encontrado status Pendente/Encaminhado.${SEM_COR}"
@@ -150,13 +185,13 @@ for pacote in $todos_pacotes; do
             echo -e "• Ação: ${VERDE}Mantido em hold com sucesso (Sistema protegido).${SEM_COR}"
         else
             echo -e "• Ação: ${VERMELHO}⚠️ BUG CRÍTICO DETECTADO! Aplicando HOLD urgente...${SEM_COR}"
-            sudo apt-mark hold "$pacote"
+            aplicar_marca hold "$pacote"
         fi
-    elif [ -n "$linhas_resolvidas" ] || [ -z "$saida_bugs" ] || echo "$saida_bugs" | grep -q "Nenhum bug" ; then
+    else
         if [ -n "$linhas_resolvidas" ]; then
-            echo -e "• Status de Bugs: ${VERDE}✅ Todos os bugs deste pacote constam como [Resolvido].${SEM_COR}"
+            echo -e "• Status de Bugs: ${VERDE}✅ Bugs listados constam como [Resolvido].${SEM_COR}"
         else
-            echo -e "• Status de Bugs: ${VERDE}✅ Nenhum bug listado no apt-listbugs.${SEM_COR}"
+            echo -e "• Status de Bugs: ${VERDE}✅ Nenhum bug ativo listado no apt-listbugs.${SEM_COR}"
         fi
 
         # Critério de liberação por tempo
@@ -164,9 +199,9 @@ for pacote in $todos_pacotes; do
             if [ "$estado_hold" == "Sim" ]; then
                 if [ "$MODO_EXECUCAO" = true ]; then
                     echo -e "• Ação: ${VERDE}Quarentena concluída e sem bugs ativos. Executando UNHOLD...${SEM_COR}"
-                    sudo apt-mark unhold "$pacote"
+                    aplicar_marca unhold "$pacote"
                 else
-                    echo -e "• Ação Simulada: [SIMULAÇÃO] Quarentena concluída. Executaria: sudo apt-mark unhold $pacote"
+                    echo -e "• Ação Simulada: [SIMULAÇÃO] Quarentena concluída. Executaria UNHOLD para: $pacote"
                 fi
             else
                 echo -e "• Ação: Livre para atualizar normalmente."
@@ -177,7 +212,7 @@ for pacote in $todos_pacotes; do
                 echo -e "• Ação: ${AMARELO}Mantido em hold (Quarentena incompleta: faltam $dias_restantes dias).${SEM_COR}"
             else
                 echo -e "• Ação: ${AMARELO}⏳ Quarentena incompleta ($diferenca_dias/5 dias). Aplicando HOLD temporal...${SEM_COR}"
-                sudo apt-mark hold "$pacote"
+                aplicar_marca hold "$pacote"
             fi
         fi
     fi
